@@ -21,16 +21,20 @@ repository into another repository, without re-uploading it.
 
 ```
 app/
-  config.py   environment settings (data dir, hash chunk size, debug delay)
-  store.py    content-addressed store + per-repo hard-link references
-  main.py     FastAPI routes (Registry v2 blob subset + /v1/mounts)
-  seed.py     deterministic sample repositories (test/registry-a, -b, release/app)
+  config.py     environment settings (data dir, hash chunk size, debug delay)
+  store.py      content-addressed store + per-repo hard-link references
+  migration.py  crash-safe upgrade of pre-fix (hex-namespace-colliding) volumes
+  main.py       FastAPI routes (Registry v2 blob subset + /v1/mounts)
+  seed.py       deterministic sample repositories (test/registry-a, -b, release/app)
 tests/
-  test_layers.py   unit, HTTP and concurrency/race tests
+  test_layers.py               unit, HTTP and concurrency/race tests
+  test_hex_repo_migration.py   hex-named child repos (both orders) + legacy migration
 scripts/
-  demo.py                end-to-end HTTP walkthrough against a running server
-  race_demo.py           mount vs source-delete, both orderings
-  parallel_verify_demo.py  slow verification of one layer vs other ops
+  demo.py                       end-to-end HTTP walkthrough against a running server
+  hex_repo_demo.py              hex-named child repo, both write orders (HTTP example)
+  legacy_upgrade_demo.py        old-volume migration + interrupted-start recovery drill
+  race_demo.py                  mount vs source-delete, both orderings
+  parallel_verify_demo.py       slow verification of one layer vs other ops
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt
@@ -103,6 +107,94 @@ curl -sS -X DELETE \
   http://127.0.0.1:8000/v2/repositories/release/app/blobs/$DIGEST
 ```
 
+### Hex-named child repositories (the reference-conflict fix)
+
+A build machine may name a **child** repository with the 64-hex part of a
+layer digest, so for `sha256:<H>` the child repository is exactly `<H>` while
+the parent keeps a normal name such as `build/parent`.  The on-disk layout
+separates the two namespaces by directory level,
+
+```
+data/blobs/sha256/<H>                 # the single payload
+data/links/<parent-repo>/<H>          # parent reference
+data/links/<H>/<H>                   # hex-named child reference (same string
+                                      # as repo and digest, but two path levels)
+```
+
+so even when the repository name and the digest hex are identical there is no
+path collision.  With this layout both write orders work and survive restart:
+
+* **parent first**: upload the layer to the parent, then upload *or* mount it
+  into the hex-named child — both return `200`/`201` instead of `500`;
+* **child first**: upload to the hex-named child first and then to the parent;
+  both requests succeed and, after a restart, the parent still pulls by digest
+  (the pre-fix scanner could lose that parent reference).
+
+A runnable walkthrough of both orders over HTTP is shipped as
+`scripts/hex_repo_demo.py` (against Compose or self-contained):
+
+```bash
+docker compose up --build                       # API on http://127.0.0.1:8000
+python scripts/hex_repo_demo.py http://127.0.0.1:8000            # both orders
+python scripts/hex_repo_demo.py http://127.0.0.1:8000 \
+  --order child-first
+python scripts/hex_repo_demo.py --local          # boots uvicorn on a temp volume
+```
+
+The equivalent curl for the child-first order (the one that lost the parent
+after restart in the old build):
+
+```bash
+HEX="$(sha256sum layer.tar | cut -d' ' -f1)"
+DIGEST="sha256:$HEX"
+CHILD="$HEX"                                   # build machine's child repo name
+curl -sS --data-binary @layer.tar \
+  http://127.0.0.1:8000/v2/repositories/$CHILD/blobs/uploads/
+curl -sS --data-binary @layer.tar \
+  http://127.0.0.1:8000/v2/repositories/build/parent/blobs/uploads/
+# restart the service / compose stack, then:
+curl -sS -o out.tar \
+  http://127.0.0.1:8000/v2/repositories/build/parent/blobs/$DIGEST
+cmp layer.tar out.tar
+```
+
+### Upgrading an old data volume (crash-safe migration)
+
+`app/migration.py` runs automatically at every startup **before** the index is
+rebuilt, so the existing `layer-data` volume can be reused directly — no dump
+or re-upload.  It recovers references from the pre-fix encodings that conflated
+the repository and digest namespaces:
+
+* JSON/JSONL/TXT manifests mapping repositories to digests
+  (`{"repositories": {...}}`, bare `{repo: [digest...]}`,
+  `[{"repo": ..., "digest": ...}]`, `repo<TAB>digest` rows, …);
+* an alternate per-repo link root `refs/<repo>/<hex>` (and `repos/…`);
+* the reversed link tree `links/<digest-hex>/<repo-path...>`;
+* flat per-digest anchors `links/<hex>` together with a manifest;
+* text marker files `links/<repo>` containing digest hex tokens.
+
+Recovered references are materialised as canonical **hard links** to the
+existing payload, so the one-payload-per-digest invariant is preserved and no
+bytes are copied.  Migration is additive and idempotent:
+
+* legacy sources are read-only (a marker file that blocks the canonical repo
+  directory is atomically moved to `legacy-backup/`, never deleted);
+* each canonical link creation is atomic and an `flock` serialises concurrent
+  startup migrations;
+* if the first upgraded startup is interrupted (process killed / host reset),
+  the canonical tree contains only a subset of links; starting again with the
+  **same volume** re-runs migration, completes every missing link, and all
+  pre-upgrade repositories — including hex-named ones — pull under their
+  original names.
+
+The interruption-recovery drill builds a legacy volume, kills a migration
+child with `SIGKILL` mid-upgrade, restarts on the same volume and verifies
+every pull plus post-upgrade reference counting:
+
+```bash
+python scripts/legacy_upgrade_demo.py
+```
+
 ## Semantics
 
 ### Shared storage and reference counting
@@ -149,9 +241,15 @@ only to make that behavior demonstrable; they are off by default.
 ### Persistence
 
 The on-disk layout is authoritative; the in-memory index is rebuilt at
-startup by scanning payload files and repository links. Restarting with the
+startup by scanning payload files and repository links.  Restarting with the
 same data dir preserves repository contents and mount outcomes. An orphaned
 link whose payload is missing is ignored rather than advertised.
+
+On startup `app/migration.py` first upgrades any older volume layout into the
+canonical `links/<repo>/<hex>` tree (see
+[Hex-named child repositories and upgrading an old volume](#hex-named-child-repositories-the-reference-conflict-fix)).
+The migration is idempotent and resumable after an interrupted first start,
+and it never copies payload bytes or deletes legacy data.
 
 ## Tests
 
@@ -164,12 +262,20 @@ and unknown-source failures leaving the target unchanged, both mount/delete
 orderings, last-reference reclamation, concurrent last-reference deletes,
 slow-verification non-blocking, pull-in-flight coherence, HTTP status codes
 (`200/201/202/400/404/409/422`), persistence across restarts, and the seeded
-sample repositories.
+sample repositories.  `tests/test_hex_repo_migration.py` additionally pins the
+incident: hex-named child repos in both write orders over HTTP and across
+restart, v2 mount into a hex repo, refcount deletion with a hex repo,
+non-corruption of a canonical hex-repo tree, every legacy volume encoding,
+idempotent re-migration, and resume after a fault-injected interrupted
+migration.
 
 Run the live demos:
 
 ```bash
 python scripts/demo.py http://127.0.0.1:8000   # full HTTP walkthrough
+python scripts/hex_repo_demo.py http://127.0.0.1:8000  # hex child, both orders
+python scripts/hex_repo_demo.py --local        # same check with an in-process server
+python scripts/legacy_upgrade_demo.py          # old-volume upgrade + SIGKILL recovery
 python scripts/race_demo.py                    # both mount-vs-delete orderings
 python scripts/parallel_verify_demo.py         # verify one layer, others proceed
 ```
@@ -182,6 +288,10 @@ python scripts/parallel_verify_demo.py         # verify one layer, others procee
   manifests, tags and chunked upload sessions are out of scope.
 * Deletion is immediate, with no trash/undo; there is no periodic GC job
   (reference counting makes reclamation immediate instead).
-* No cross-process file locking or crash recovery beyond the atomic
-  rename/link operations; a crash between "write temp" and "promote" leaves
-  only a `.tmp-*` file, which is ignored on load.
+* Uploads use atomic temp-file rename/link promotion: a crash between writing
+  the temp body and promoting it leaves only a `.tmp-*` file, which is ignored
+  on load.  Legacy-volume migration is deliberately additive and resumable
+  (see above); there is no journal for in-place delete/reclaim operations,
+  whose critical sections are guarded by the process lock and atomic unlink.
+* No multi-node coordination: the service is single-process; the migration
+  `flock` only serialises startup migrators sharing one volume.

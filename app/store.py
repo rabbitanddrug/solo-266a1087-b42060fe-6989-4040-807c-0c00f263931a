@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Settings
+from .migration import MigrationReport, migrate_data_dir
 
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_COMPONENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -103,6 +104,11 @@ class LayerStore:
         self._blobs: dict[str, Blob] = {}
         self._links: dict[str, set[str]] = {}
         self._ensure_dirs()
+        # Upgrade any pre-fix on-disk reference layout (e.g. a volume where a
+        # digest-hex-named child repository collided with digest paths) into
+        # the canonical links/<repo>/<hex> tree.  Idempotent and resumable
+        # after an interrupted first startup.
+        self.migration_report: MigrationReport = migrate_data_dir(self.root)
         self._load()
 
     # ----------------------------------------------------------------- setup
