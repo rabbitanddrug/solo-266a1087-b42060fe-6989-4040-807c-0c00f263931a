@@ -1,0 +1,23 @@
+services:
+  layer-registry:
+    build: .
+    image: local-oci-layer-registry:latest
+    ports:
+      - "8000:8000"
+    environment:
+      LAYER_REGISTRY_DATA_DIR: /data
+      SEED_SAMPLES: "true"
+      # Set to a positive number to deliberately slow verification of one
+      # layer (used by the concurrency demo/tests). Off by default.
+      DEBUG_VERIFY_DELAY_SECONDS: "0"
+    volumes:
+      - layer-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  layer-data:
